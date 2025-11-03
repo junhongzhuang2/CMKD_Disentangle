@@ -67,6 +67,19 @@ def evaluation(model, dataloader, device):
     tot_labels = np.concatenate(tot_labels)
     return tot_pred_f, tot_pred_s, tot_labels
 
+def infoNCE_loss(ecg_features, ppg_features, temperature=0.5):
+    batch_size = ecg_features.size(0)
+    #对向量进行归一化，1DCNN输出的是（N*C），每一行是一个样本的特征向量
+    ecg_features = nn.functional.normalize(ecg_features, dim=1)
+    ppg_features = nn.functional.normalize(ppg_features, dim=1)
+
+    logits = torch.matmul(ecg_features, ppg_features.T) / temperature
+    labels = torch.arange(batch_size).to(ecg_features.device)#生成一个从 0 到 batch_size-1 的一维张量。并将其移动到与 ecg_features 相同的设备上（CPU 或 GPU）
+    loss_fn = nn.CrossEntropyLoss()
+    loss = loss_fn(logits, labels)
+    return loss
+
+
 def main():
     # DIRECTORY WHERE DATA ARE STORED
     dir_ = sys.argv[1]

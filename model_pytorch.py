@@ -154,6 +154,8 @@ class DisCoMKD_Physio(torch.nn.Module):
             emb_spec = self.ecg_enc_spec(x).squeeze()
             task_feat = torch.cat([emb_inv,emb_spec[:,0:nfeat]],dim=1)
             return self.task_cl_ecg(task_feat)
+        
+        
         def pred_ppgEnc(self, x):        
             emb_inv = self.ppg_enc_inv(x).squeeze()
             nfeat = emb_inv.shape[1]//2
