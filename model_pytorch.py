@@ -44,123 +44,120 @@ class ProjHead(torch.nn.Module):
         proj = self.bn1(proj)
         proj = F.relu(proj)        
         return  proj
-
-
-class DisCoMKD(torch.nn.Module):
-    def __init__(self, input_channel_first=4, input_channel_second=2, num_classes=10, f_encoder='image', s_encoder='image'):
-        super(DisCoMKD, self).__init__()
-        self.first_enc_inv = None
-        self.second_enc_inv = None
-        self.first_enc_spec = None
-        self.second_enc_spec = None
-
-
-        if f_encoder == 'image' or f_encoder == 'spectro' or f_encoder== 'thermal':
-            first_enc_inv = resnet18(weights=None)
-            first_enc_inv.conv1 = nn.Conv2d(input_channel_first, 64, kernel_size=7, stride=2, padding=3,bias=False)
-            self.first_enc_inv = nn.Sequential(*list(first_enc_inv.children())[:-1])
-
-            first_enc_spec = resnet18(weights=None)
-            first_enc_spec.conv1 = nn.Conv2d(input_channel_first, 64, kernel_size=7, stride=2, padding=3,bias=False)
-            self.first_enc_spec = nn.Sequential(*list(first_enc_spec.children())[:-1])
-        elif f_encoder == 'mnist' :
-            self.first_enc_inv = ModelEncoderLeNet()
-            self.first_enc_spec = ModelEncoderLeNet()
-
-        if s_encoder== 'image' or s_encoder == 'spectro' or s_encoder== 'thermal':
-            second_enc_inv = resnet18(weights=None)
-            second_enc_inv.conv1 = nn.Conv2d(input_channel_second, 64, kernel_size=7, stride=2, padding=3,bias=False)
-            self.second_enc_inv = nn.Sequential(*list(second_enc_inv.children())[:-1])
-
-            second_enc_spec = resnet18(weights=None)
-            second_enc_spec.conv1 = nn.Conv2d(input_channel_second, 64, kernel_size=7, stride=2, padding=3,bias=False)
-            self.second_enc_spec = nn.Sequential(*list(second_enc_spec.children())[:-1])
-        elif s_encoder == "mnist":
-            self.second_enc_inv = ModelEncoderLeNet()
-            self.second_enc_spec = ModelEncoderLeNet()
-
-        self.task_dom = FC_Classifier(2)
-        self.task_dom2 = FC_Classifier(2)
-        self.task_cl = nn.LazyLinear(num_classes)
-        self.task_cl2 = nn.LazyLinear(num_classes)
-        self.task_cl3 = FC_Classifier(num_classes)
+    
+#添加1-DCNN提取器类
+class CNN1DExtractor(nn.Module):
+   
+    def __init__(self, in_channels=1, num_filters_start=64):
+        super(CNN1DExtractor, self).__init__()
         
-        self.discr = FC_Classifier(2)
-
-        self.projF = ProjHead(256)
-        self.projS = ProjHead(256)
-
-    def forward(self, x, lambda_val=1.):
-        f_x, s_x = x
-        f_emb_inv = self.first_enc_inv(f_x).squeeze()
-        f_emb_spec = self.first_enc_spec(f_x).squeeze()
-        s_emb_inv = self.second_enc_inv(s_x).squeeze()
-        s_emb_spec = self.second_enc_spec(s_x).squeeze()
+        # --- 卷积块 1 ---
+        self.block1 = nn.Sequential(
+            nn.Conv1d(in_channels=in_channels, out_channels=num_filters_start, kernel_size=7, padding='same'),#padding='same'确保卷积操作后的输出信号长度与输入信号长度相同
+            nn.BatchNorm1d(num_filters_start),
+            nn.ReLU(),
+            nn.MaxPool1d(kernel_size=2)
+        )
         
-        nfeat = f_emb_inv.shape[1]//2
+        # --- 卷积块 2 ---
+        self.block2 = nn.Sequential(
+            nn.Conv1d(in_channels=num_filters_start, out_channels=num_filters_start * 2, kernel_size=7, padding='same'),
+            nn.BatchNorm1d(num_filters_start * 2),
+            nn.ReLU(),
+            nn.MaxPool1d(kernel_size=2)
+        )
         
-        f_shared_discr = self.projF(f_emb_inv)
-        s_shared_discr = self.projS(s_emb_inv)
-
-        f_domain_discr = f_emb_spec[:,0:nfeat]
-        s_domain_discr = s_emb_spec[:,0:nfeat]
-        f_domain_useless = f_emb_spec[:,nfeat::]
-        s_domain_useless = s_emb_spec[:,nfeat::]
-
-        f_task_feat = torch.cat([f_shared_discr,f_domain_discr],dim=1)
-        s_task_feat = torch.cat([s_shared_discr,s_domain_discr],dim=1)
-
-        pred_f_emb_dom = torch.cat( [self.task_dom(f_domain_discr), self.task_dom2(f_domain_useless)], dim=0)
-        pred_s_emb_dom = torch.cat( [self.task_dom(s_domain_discr), self.task_dom2(s_domain_useless)], dim=0)
-
-        return f_shared_discr, s_shared_discr, f_domain_discr, f_domain_useless, s_domain_discr, s_domain_useless, \
-               pred_f_emb_dom, pred_s_emb_dom, \
-               self.task_cl(f_task_feat), self.task_cl2(s_task_feat), \
-               self.discr(grad_reverse(f_shared_discr,lambda_val)), self.discr(grad_reverse(s_shared_discr,lambda_val)), \
-               self.task_cl3(f_shared_discr), self.task_cl3(s_shared_discr), \
-               self.task_cl3(f_domain_discr),  self.task_cl3(s_domain_discr)
-
-    def pred_firstEnc(self, x):        
-        emb_inv = self.first_enc_inv(x).squeeze()
-        nfeat = emb_inv.shape[1]//2
-        emb_inv = self.projF(emb_inv)
-        emb_spec = self.first_enc_spec(x).squeeze()
-        task_feat = torch.cat([emb_inv,emb_spec[:,0:nfeat]],dim=1)
-        return self.task_cl(task_feat)
-
-    def pred_secondEnc(self, x):        
-        emb_inv = self.second_enc_inv(x).squeeze()
-        nfeat = emb_inv.shape[1]//2
-        emb_inv = self.projS(emb_inv)
-        emb_spec = self.second_enc_spec(x).squeeze()
-        task_feat = torch.cat([emb_inv,emb_spec[:,0:nfeat]],dim=1)
-        return self.task_cl2(task_feat)
-
-class ModelEncoderLeNet(nn.Module):
-    # network structure
-    def __init__(self):
-        super(ModelEncoderLeNet, self).__init__()
-        self.conv1 = nn.LazyConv2d(6, 5, padding=2)
-        self.conv2 = nn.LazyConv2d(16, 5)
-        self.fc1 = nn.LazyLinear(512)
-        #self.fc1   = nn.LazyLinear(120)
-        #self.fc2   = nn.LazyLinear(84)
-        #self.fc3   = nn.LazyLinear(10)
+        # --- 卷积块 3 ---
+        self.block3 = nn.Sequential(
+            nn.Conv1d(in_channels=num_filters_start * 2, out_channels=num_filters_start * 4, kernel_size=7, padding='same'),
+            nn.BatchNorm1d(num_filters_start * 4),
+            nn.ReLU(),
+            nn.MaxPool1d(kernel_size=2)
+        )
+        
+    
+        self.global_pool = nn.AdaptiveAvgPool1d(1)#一维自适应平均池化，不需要指定 kernel_size，只需要输入需要的输出长度。它会自动计算出合适的池化窗口大小和步长，来得到想要的输出尺寸。比如这里输入是 (batch_size, channels, length)，输出就是 (batch_size, channels, 1)
 
     def forward(self, x):
-        '''
-        One forward pass through the network.
         
-        Args:
-            x: input
-        '''
-        x = F.max_pool2d(F.relu(self.conv1(x)), (2, 2))
-        #print(x.shape)
-        x = F.max_pool2d(F.relu(self.conv2(x)), (2, 2))
-        #print(x.shape)
-        x = torch.flatten(x, start_dim=1)
-        #print(x.shape)
-        #x = x.view(-1, self.num_flat_features(x))
-        x = F.relu(self.fc1(x))
-        #print(x.shape)
+        x = self.block1(x)
+        x = self.block2(x)
+        x = self.block3(x)
+        
+        x = self.global_pool(x)
+        
+        x = torch.flatten(x, 1)
+        
         return x
+class DisCoMKD_Physio(torch.nn.Module):
+    def __init__(self, num_classes, cnn_out_dim=256, proj_dim=128):
+        super(DisCoMKD_Physio, self).__init__()
+        self.ecg_enc_inv = CNN1DExtractor(in_channels=1, num_filters_start=64)
+        self.ecg_enc_spec = CNN1DExtractor(in_channels=1, num_filters_start=64)
+
+        self.ppg_enc_inv = CNN1DExtractor(in_channels=1, num_filters_start=64)
+        self.ppg_enc_spec = CNN1DExtractor(in_channels=1, num_filters_start=64)
+
+
+        self.proj_ecg = ProjHead(proj_dim)
+        self.proj_ppg = ProjHead(proj_dim)
+
+        self.modality_classifier = FC_Classifier(2)
+        #用于提取出specific特征
+        self.domain_discriminator_inf= FC_Classifier(2)
+        self.domain_discriminator_irr = FC_Classifier(2)
+        #对抗训练的判别器，用于z_inv，计算L_adv
+        self.discr_adv = FC_Classifier(2)
+        #输入融合z_inv和z_inf的特征
+        self.task_cl_ecg = nn.LazyLinear(num_classes)
+        self.task_cl_ppg = nn.LazyLinear(num_classes)
+        #辅助任务分类器，强制学习更通用的判别特征，共用一个分类器，z_inv 和 z_inf 虽然来源不同，一个代表共享信息，一个代表特定信息，但它们最终都必须对下游任务有贡献。
+        self.task_cl3 = FC_Classifier(num_classes)
+
+
+        def forward(self, x,lambda_val=1.0):
+            ecg_x, ppg_x = x
+            ecg_emb_inv = self.ecg_enc_inv(ecg_x).squeeze()
+            ecg_emb_spec = self.ecg_enc_spec(ecg_x).squeeze()
+            ppg_emb_inv = self.ppg_enc_inv(ppg_x).squeeze()
+            ppg_emb_spec = self.ppg_enc_spec(ppg_x).squeeze()
+
+            nfeat = ecg_emb_inv.shape[1]//2
+
+            ecg_inv= self.proj_ecg(ecg_emb_inv)
+            ppg_inv= self.proj_ppg(ppg_emb_inv)
+
+            ecg_inf = ecg_emb_spec[:,0:nfeat]
+            ppg_inf = ppg_emb_spec[:,0:nfeat]
+            ecg_irr = ecg_emb_spec[:,nfeat::]
+            ppg_irr = ppg_emb_spec[:,nfeat::]
+
+            ecg_task_feat = torch.cat([ecg_inv,ecg_inf],dim=1)
+            ppg_task_feat = torch.cat([ppg_inv,ppg_inf],dim=1)
+
+            #将z_inv和z_inf分别送入各自的任务分类器，将得分拼接作为最终的任务预测
+            pred_ecg_emb_dom = torch.cat( [self.domain_discriminator_inf(ecg_inf), self.domain_discriminator_irr(ecg_irr)], dim=0)
+            pred_ppg_emb_dom = torch.cat( [self.domain_discriminator_inf(ppg_inf), self.domain_discriminator_irr(ppg_irr)], dim=0)
+
+            return ecg_inv, ppg_inv, ecg_inf, ecg_irr, ppg_inf, ppg_irr, \
+                   pred_ecg_emb_dom, pred_ppg_emb_dom, \
+                   self.task_cl_ecg(ecg_task_feat), self.task_cl_ppg(ppg_task_feat), \
+                   self.discr_adv(grad_reverse(ecg_inv,lambda_val)), self.discr_adv(grad_reverse(ppg_inv,lambda_val)), \
+                   self.task_cl3(ecg_inv), self.task_cl3(ppg_inv), \
+                    self.task_cl3(ecg_inf),  self.task_cl3(ppg_inf)
+        
+        #返回身份识别的预测结果，格式为(batch_size, num_classes)，每个元素表示对应类别的得分
+        def pred_ecgEnc(self, x):        
+            emb_inv = self.ecg_enc_inv(x).squeeze()
+            nfeat = emb_inv.shape[1]//2
+            emb_inv = self.proj_ecg(emb_inv)
+            emb_spec = self.ecg_enc_spec(x).squeeze()
+            task_feat = torch.cat([emb_inv,emb_spec[:,0:nfeat]],dim=1)
+            return self.task_cl_ecg(task_feat)
+        def pred_ppgEnc(self, x):        
+            emb_inv = self.ppg_enc_inv(x).squeeze()
+            nfeat = emb_inv.shape[1]//2
+            emb_inv = self.proj_ppg(emb_inv)
+            emb_spec = self.ppg_enc_spec(x).squeeze()
+            task_feat = torch.cat([emb_inv,emb_spec[:,0:nfeat]],dim=1)
+            return self.task_cl_ppg(task_feat)
