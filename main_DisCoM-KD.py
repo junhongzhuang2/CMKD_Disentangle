@@ -2,64 +2,70 @@
 import torch
 import torch.nn as nn
 import sys
-from torch.utils.data import TensorDataset, DataLoader
+from torch.utils.data import TensorDataset, DataLoader,Dataset
 import numpy as np
-import sys
 from sklearn.utils import shuffle
-from model_pytorch import DisCoMKD
+from model_pytorch import DisCoMKD_Physio
 import time
 from sklearn.metrics import f1_score
-from functions import TRAIN_BATCH_SIZE, LEARNING_RATE, EPOCHS, transform, MyDataset, hashPREFIX2SOURCE
+from functions import TRAIN_BATCH_SIZE, LEARNING_RATE, EPOCHS, transform, MyDataset
 import os
 import warnings
 warnings.filterwarnings('ignore')
 
 
-def createDataLoader2(x, y, tobeshuffled, transform , BATCH_SIZE, type_data='RGB'):
-    #DATALOADER TRAIN
-    x_tensor = torch.tensor(x, dtype=torch.float32)
-    y_tensor = torch.tensor(y, dtype=torch.int64)
-    dataset = None
-    #'DEPTH','RGB','MS','SAR','SPECTRO','MNIST',"THERMAL"}
-    if type_data == 'RGB' or type_data=='MS' or type_data=='MNIST' or type_data=='SAR' or type_data=='DEPTH' or type_data=='THERMAL':
-        dataset = MyDataset(x_tensor, y_tensor, transform=transform)
-    else:
-        dataset = TensorDataset(x_tensor, y_tensor)
-    dataloader = DataLoader(dataset, shuffle=tobeshuffled, batch_size=BATCH_SIZE)
-    return dataloader
-
-def createDataLoader(x_ms, x_sar, y, tobeshuffled, BATCH_SIZE):
-    #DATALOADER TRAIN
-    x_ms_tensor = torch.tensor(x_ms, dtype=torch.float32)
-    x_sar_tensor = torch.tensor(x_sar, dtype=torch.float32)
-    y_tensor = torch.tensor(y, dtype=torch.int64)
-
-    dataset = TensorDataset(x_ms_tensor, x_sar_tensor, y_tensor)
-    dataloader = DataLoader(dataset, shuffle=tobeshuffled, batch_size=BATCH_SIZE)
+class PairedPhysioDataset(Dataset):
+    def __init__(self, ecg_data, ppg_data, labels, transform=None):
+        self.ecg_data = torch.tensor(ecg_data, dtype=torch.float32)
+        self.ppg_data = torch.tensor(ppg_data, dtype=torch.float32)
+        self.labels = torch.tensor(labels, dtype=torch.int64)
+        self.transform = transform # 如果需要对信号做增强，可以在这里加
+        
+    def __getitem__(self, index):
+        x_ecg = self.ecg_data[index]
+        x_ppg = self.ppg_data[index]
+        y = self.labels[index]
+        return x_ecg, x_ppg, y
+    
+    def __len__(self):
+        return len(self.labels)
+    
+def createPairedDataLoader(ecg, ppg, y, tobeshuffled, BATCH_SIZE):
+    dataset = PairedPhysioDataset(ecg, ppg, y)
+    dataloader = DataLoader(dataset, shuffle=tobeshuffled, batch_size=BATCH_SIZE, drop_last=True)
     return dataloader
 
 def evaluation(model, dataloader, device):
     model.eval()
-    tot_pred_f = []
-    tot_pred_s = []
+    tot_pred_ecg = []
+    tot_pred_ppg = []
     tot_labels = []
-    for x_batch_f, x_batch_s, y_batch in dataloader:
-        x_batch_f = x_batch_f.to(device)
-        x_batch_s = x_batch_s.to(device)
-        y_batch = y_batch.to(device)
-        pred_f = model.pred_firstEnc(x_batch_f)
-        pred_s = model.pred_secondEnc(x_batch_s)
-        pred_npy_f = np.argmax(pred_f.cpu().detach().numpy(), axis=1)
-        tot_pred_f.append( pred_npy_f )
+    
+    # DataLoader 现在返回三个值
+    with torch.no_grad():
+        for x_batch_ecg, x_batch_ppg, y_batch in dataloader:
+            x_batch_ecg = x_batch_ecg.to(device)
+            x_batch_ppg = x_batch_ppg.to(device)
+            y_batch = y_batch.to(device)
+            
+            # 调用新的预测方法
+            pred_ecg = model.pred_ecgEnc(x_batch_ecg)
+            pred_ppg = model.pred_ppgEnc(x_batch_ppg)
+            
+            pred_npy_ecg = np.argmax(pred_ecg.cpu().detach().numpy(), axis=1)
+            tot_pred_ecg.append(pred_npy_ecg)
 
-        pred_npy_s = np.argmax(pred_s.cpu().detach().numpy(), axis=1)
-        tot_pred_s.append( pred_npy_s )
+            pred_npy_ppg = np.argmax(pred_ppg.cpu().detach().numpy(), axis=1)
+            tot_pred_ppg.append(pred_npy_ppg)
 
-        tot_labels.append( y_batch.cpu().detach().numpy())
-    tot_pred_f = np.concatenate(tot_pred_f)
-    tot_pred_s = np.concatenate(tot_pred_s)
+            tot_labels.append(y_batch.cpu().detach().numpy())
+            
+    tot_pred_ecg = np.concatenate(tot_pred_ecg)
+    tot_pred_ppg = np.concatenate(tot_pred_ppg)
     tot_labels = np.concatenate(tot_labels)
-    return tot_pred_f, tot_pred_s, tot_labels
+    return tot_pred_ecg, tot_pred_ppg, tot_labels
+
+
 
 def infoNCE_loss(ecg_features, ppg_features, temperature=0.5):
     batch_size = ecg_features.size(0)
@@ -70,89 +76,82 @@ def infoNCE_loss(ecg_features, ppg_features, temperature=0.5):
     logits = torch.matmul(ecg_features, ppg_features.T) / temperature
     labels = torch.arange(batch_size).to(ecg_features.device)#生成一个从 0 到 batch_size-1 的一维张量。并将其移动到与 ecg_features 相同的设备上（CPU 或 GPU）
     loss_fn = nn.CrossEntropyLoss()
-    loss = loss_fn(logits, labels)
+    loss1 = loss_fn(logits, labels)
+    loss2 = loss_fn(logits.T, labels)
+    loss = (loss1 + loss2) / 2
     return loss
 
 
 def main():
-    # DIRECTORY WHERE DATA ARE STORED
-    dir_ = sys.argv[1]
+    if len(sys.argv) < 4:
+        print("Usage: python main.py <data_dir> <ecg_prefix> <ppg_prefix>")
+        dir_ = "./data"       
+        ecg_prefix = "ECG"
+        ppg_prefix = "PPG"
+    else:
+        dir_ = sys.argv[1]
+        ecg_prefix = sys.argv[2] # 对应 Model 中的 First
+        ppg_prefix = sys.argv[3] # 对应 Model 中的 Second
 
-    # PREFIX OF THE FIRST MODALITY
-    first_prefix = sys.argv[2]
+    prefix_method = "DisCoM-KD-Physio"
 
-    # PREFIX OF THE SECOND MODALITY
-    second_prefix = sys.argv[3]
-
-    prefix_method = "DisCoM-KD"
     #CREATE FOLDER TO STORE RESULTS
-    dir_name_f = dir_+"/OUR-%s_%s"%(prefix_method, first_prefix)
-    if not os.path.exists(dir_name_f):
-        os.mkdir(dir_name_f)
+    dir_name = dir_+"/OUR-%s"%(prefix_method)
+    if not os.path.exists(dir_name):
+        os.mkdir(dir_name)
+    output_file_ecg = dir_name+"/WEIGHTS_ECG.pth"
+    output_file_ppg = dir_name+"/WEIGHTS_PPG.pth"
 
-    output_file_f = dir_name_f+"/WEIGHTS.pth"
 
-    dir_name_s = dir_+"/OUR-%s_%s"%(prefix_method, second_prefix)
-    if not os.path.exists(dir_name_s):
-        os.mkdir(dir_name_s)
 
-    output_file_s = dir_name_s+"/WEIGHTS.pth"
-
-    first_enc = hashPREFIX2SOURCE[first_prefix]
-    second_enc = hashPREFIX2SOURCE[second_prefix]
-
-    # WE HAVE PRE NORMALIZED THE DATA IN ORDER TO AVOID THIS STEP ONLINE
-    # first_data HAS A DIMENSION S x C1 x H1 x W1 where S number of samples, C1 number of channels of the first modality, H1 height of the images of the first modality, W1 width of the images of the first modality
-    # second_data HAS A DIMENSION S x C2 x H2 x W2 where S number of samples, C2 number of channels of the second modality, H2 height of the images of the second modality, W2 width of the images of the second modality
-
-    first_data = np.load("%s/%s_data_normalized.npy"%(dir_,first_prefix))
-    second_data = np.load("%s/%s_data_normalized.npy"%(dir_,second_prefix))
-
-    # labels HAS A DIMENSION  S where S number of samples
-
+    print("Loading Data...")
+    ecg_data = np.load("%s/%s_data_normalized.npy"%(dir_, ecg_prefix))
+    ppg_data = np.load("%s/%s_data_normalized.npy"%(dir_, ppg_prefix))
     labels = np.load("%s/labels.npy"%dir_)
+    
+    #为了适应模型输入，增加一个通道维度
+    if ecg_data.ndim == 2:
+        ecg_data = np.expand_dims(ecg_data, axis=1)
+    if ppg_data.ndim == 2:
+        ppg_data = np.expand_dims(ppg_data, axis=1)
+
 
     # THESE ARE THE IDX (ROW NUMBER) CORRESPONDING TO THE TRAINING, VALIDATION AND TEST SET
     train_idx = np.load("%s/train_idx.npy"%(dir_))
     valid_idx = np.load("%s/valid_idx.npy"%(dir_)) 
     test_idx = np.load("%s/test_idx.npy"%(dir_))
 
-    train_f_data = first_data[train_idx]
-    valid_f_data = first_data[valid_idx]
-    test_f_data = first_data[test_idx]
-
-    train_s_data = second_data[train_idx]
-    valid_s_data = second_data[valid_idx]
-    test_s_data = second_data[test_idx]
-
+    train_ecg = ecg_data[train_idx]
+    train_ppg = ppg_data[train_idx]
     train_labels = labels[train_idx]
+
+    valid_ecg = ecg_data[valid_idx]
+    valid_ppg = ppg_data[valid_idx]
     valid_labels = labels[valid_idx]
+
+    test_ecg = ecg_data[test_idx]
+    test_ppg = ppg_data[test_idx]
     test_labels = labels[test_idx]
 
     n_classes = len(np.unique(labels))
+    #同步 Shuffle,以保证 ECG 和 PPG 数据的对应关系
+    train_ecg, train_ppg, train_labels = shuffle(train_ecg, train_ppg, train_labels, random_state=42)
 
-    train_f_data, train_label_f = shuffle(train_f_data, train_labels)
-    train_s_data, train_label_s = shuffle(train_s_data, train_labels)
-
-    dataloader_train_f = createDataLoader2(train_f_data, train_label_f, True, transform, TRAIN_BATCH_SIZE, type_data=first_prefix)
-    dataloader_train_s = createDataLoader2(train_s_data, train_label_s, True, transform, TRAIN_BATCH_SIZE, type_data=second_prefix)
-
-    #DATALOADER VALID
-    dataloader_valid = createDataLoader(valid_f_data, valid_s_data, valid_labels, False, 512)
-
-    #DATALOADER TEST
-    dataloader_test = createDataLoader(test_f_data, test_s_data, test_labels, False, 512)
+    dataloader_train = createPairedDataLoader(train_ecg, train_ppg, train_labels, True, TRAIN_BATCH_SIZE)
+    dataloader_valid = createPairedDataLoader(valid_ecg, valid_ppg, valid_labels, False, 512)
+    dataloader_test = createPairedDataLoader(test_ecg, test_ppg, test_labels, False, 512)
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    #DisCoM-KD
-    model = DisCoMKD(input_channel_first=first_data.shape[1], input_channel_second=second_data.shape[1],  num_classes=n_classes, f_encoder=first_enc, s_encoder=second_enc)
+
+    #DisCoMKD_Physio
+    model = DisCoMKD_Physio(num_classes=n_classes, proj_dim=128)
     model = model.to(device)
 
     loss_fn = nn.CrossEntropyLoss()
     optimizer = torch.optim.Adam(params=model.parameters(), lr=LEARNING_RATE)
 
-    global_valid_f = 0
-    global_valid_s = 0
+    global_valid_ecg = 0
+    global_valid_ppg = 0
 
     for epoch in range(EPOCHS):
         start = time.time()
@@ -161,90 +160,95 @@ def main():
         den = 0
         lambda_ = 1.0
 
-        for xy_f, xy_s in zip(dataloader_train_f,dataloader_train_s):
-            x_batch_f, y_batch_f = xy_f
-            x_batch_s, y_batch_s = xy_s
+        for x_batch_ecg, x_batch_ppg, y_batch in dataloader_train:
             optimizer.zero_grad()
-            x_batch_f = x_batch_f.to(device)
-            x_batch_s = x_batch_s.to(device)
-            y_batch_f = y_batch_f.to(device)
-            y_batch_s = y_batch_s.to(device)
+            x_batch_ecg = x_batch_ecg.to(device)
+            x_batch_ppg = x_batch_ppg.to(device)
+            y_batch = y_batch.to(device)
             
-            f_shared_discr, \
-            s_shared_discr, \
-            f_domain_discr, \
-            f_domain_useless, \
-            s_domain_discr, \
-            s_domain_useless, \
-            pred_dom_f, \
-            pred_dom_s, \
-            pred_f, \
-            pred_s, \
-            discr_f, \
-            discr_s, \
-            pred_f_shared, \
-            pred_s_shared, \
-            pred_task_f_domain_discr, \
-            pred_task_s_domain_discr =  model([x_batch_f, x_batch_s], lambda_val=lambda_)
+            (ecg_inv, ppg_inv, 
+             ecg_inf, ecg_irr, 
+             ppg_inf, ppg_irr,
+             pred_ecg_emb_dom, pred_ppg_emb_dom,
+             pred_task_ecg, pred_task_ppg,  # Attention 融合后的主任务预测
+             discr_ecg, discr_ppg,          # 对抗判别器输出
+             pred_aux_inv_ecg, pred_aux_inv_ppg, # 辅助任务 (inv)
+             pred_aux_inf_ecg, pred_aux_inf_ppg  # 辅助任务 (inf)
+            ) = model([x_batch_ecg, x_batch_ppg], lambda_val=lambda_)
 
-            # L_{CL}
-            tot_pred = torch.cat([pred_f, pred_s])   
-            loss_pred = loss_fn(tot_pred, torch.cat([y_batch_f, y_batch_s]) )
+             # 1. 主任务损失 L_{CL} (Attention 融合后的)
+            loss_pred = loss_fn(pred_task_ecg, y_batch) + loss_fn(pred_task_ppg, y_batch)
 
-            # L_{ADV}
-            tot_pred_adv = torch.cat([discr_f, discr_s])
-            y_dom = torch.cat([ torch.ones_like(discr_f), torch.zeros_like(discr_s)] )
-            loss_adv_dann = loss_fn( tot_pred_adv, y_dom )    
+            # 2. 对抗性损失 L_{ADV} (强制 inv 特征不包含模态信息)
+            # Label: ECG设为1, PPG设为0
+            y_dom_ecg = torch.ones(x_batch_ecg.size(0), dtype=torch.long).to(device)
+            y_dom_ppg = torch.zeros(x_batch_ppg.size(0), dtype=torch.long).to(device)
 
-            # L_{MOD}
-            tot_pred_dom = torch.cat([pred_dom_f, pred_dom_s])
-            y_dom = torch.cat([ torch.ones_like(pred_dom_f), torch.zeros_like(pred_dom_s)] )
-            loss_pred_dom =loss_fn(tot_pred_dom, y_dom)
+            loss_adv = loss_fn(discr_ecg, y_dom_ecg) + loss_fn(discr_ppg, y_dom_ppg)
 
-            # L_{AUX}
-            loss_pred_domain_discr = loss_fn( torch.cat([pred_task_f_domain_discr, pred_task_s_domain_discr]), torch.cat([y_batch_f, y_batch_s]) )
-            tot_pred_shared = torch.cat([pred_f_shared, pred_s_shared]) 
-            loss_pred_shared = loss_fn(tot_pred_shared, torch.cat([y_batch_f, y_batch_s]) )
+            # 模态分类损失L_{MOD}
+            y_mod_ecg_full = torch.cat([y_dom_ecg, y_dom_ecg]) # 全是 1
+            y_mod_ppg_full = torch.cat([y_dom_ppg, y_dom_ppg]) # 全是 0
+            loss_mod = loss_fn(pred_ecg_emb_dom, y_mod_ecg_full) + \
+                       loss_fn(pred_ppg_emb_dom, y_mod_ppg_full)
+
+            # L_{AUX}辅助任务损失
+            loss_aux = loss_fn(pred_aux_inv_ecg, y_batch) + loss_fn(pred_aux_inv_ppg, y_batch) + \
+                       loss_fn(pred_aux_inf_ecg, y_batch) + loss_fn(pred_aux_inf_ppg, y_batch)
             
-            # L_{\perp}
-            emb_dom_info = nn.functional.normalize( torch.cat([f_domain_discr, s_domain_discr]) )
-            emb_dom_uninfo = nn.functional.normalize( torch.cat([f_domain_useless, s_domain_useless]) )
-            emb_shared = nn.functional.normalize( torch.cat([f_shared_discr, s_shared_discr]) )
+            # L_{\perp}正交性约束
+            emb_ecg_inf = nn.functional.normalize(ecg_inf)
+            emb_ecg_irr = nn.functional.normalize(ecg_irr)
+            emb_ecg_inv = nn.functional.normalize(ecg_inv)
+            
+            emb_ppg_inf = nn.functional.normalize(ppg_inf)
+            emb_ppg_irr = nn.functional.normalize(ppg_irr)
+            emb_ppg_inv = nn.functional.normalize(ppg_inv)
 
-            loss_ortho = torch.mean( torch.sum(emb_dom_info * emb_dom_uninfo, dim=1) ) \
-                        + torch.mean( torch.sum(emb_dom_info * emb_shared, dim=1) ) \
+            loss_ortho = torch.mean(torch.sum(emb_ecg_inf * emb_ecg_irr, dim=1)) + \
+                         torch.mean(torch.sum(emb_ecg_inf * emb_ecg_inv, dim=1)) + \
+                         torch.mean(torch.sum(emb_ppg_inf * emb_ppg_irr, dim=1)) + \
+                         torch.mean(torch.sum(emb_ppg_inf * emb_ppg_inv, dim=1))
+            loss_infoNCE = infoNCE_loss(ecg_inv, ppg_inv, temperature=0.1)
+            #这里可以给 infoNCE 损失加一个权重
+            Info_loss_weight = 1.0
+            loss_infoNCE = Info_loss_weight * loss_infoNCE
+            loss = loss_pred + loss_adv + loss_mod + loss_aux + loss_ortho + loss_infoNCE
 
-            loss = loss_pred + loss_pred_shared + loss_pred_domain_discr + loss_pred_dom  + loss_adv_dann  + loss_ortho #+ loss_contra_sel#+ loss_contra_sel#+ loss_adv_dann + loss_adv_dann #+ # + loss_contra_cl #+ loss_adv_dann#
             
             loss.backward() # backward pass: backpropagate the prediction loss
             optimizer.step() # gradient descent: adjust the parameters by the gradients collected in the backward pass
-            tot_loss+= loss.cpu().detach().numpy()
+            tot_loss += loss.item()
             den+=1.
 
         end = time.time()
-        pred_valid_f, pred_valid_s, labels_valid = evaluation(model, dataloader_valid, device)
-        f1_val_f = f1_score(labels_valid, pred_valid_f, average="weighted")
-        f1_val_s = f1_score(labels_valid, pred_valid_s, average="weighted")
+        # 验证 ECG 分支
+        pred_valid_ecg, _, labels_valid = evaluation(model, dataloader_valid, device)
+        f1_val_ecg = f1_score(labels_valid, pred_valid_ecg, average="weighted")
 
-        pred_test_f, pred_test_s, labels_test = evaluation(model, dataloader_test, device)
-        f1_test_f = f1_score(labels_test, pred_test_f, average="weighted")
-        f1_test_s = f1_score(labels_test, pred_test_s, average="weighted")
+        # 验证 PPG 分支 
+        _, pred_valid_ppg, _ = evaluation(model, dataloader_valid, device)
+        f1_val_ppg = f1_score(labels_valid, pred_valid_ppg, average="weighted")
+
+        #测试集上评估
+        pred_test_ecg, pred_test_ppg, labels_test = evaluation(model, dataloader_test, device)
+        f1_test_ecg = f1_score(labels_test, pred_test_ecg, average="weighted")
+        f1_test_ppg = f1_score(labels_test, pred_test_ppg, average="weighted")
 
         final_string = "TRAIN LOSS at Epoch %d: %.4f"%(epoch, tot_loss/den)
-        if f1_val_f > global_valid_f:
-            global_valid_f = f1_val_f
-            torch.save(model.state_dict(), output_file_f)
-            final_string = final_string+" BEST on %s F1 on TEST SET %.2f"%(first_prefix, 100*f1_test_f)
+
+        if f1_val_ecg > global_valid_ecg:
+            global_valid_ecg = f1_val_ecg
+            torch.save(model.state_dict(), output_file_ecg)
+            final_string += " || BEST ECG (Test F1: %.2f)"%(100*f1_test_ecg)
         
-        if f1_val_s > global_valid_s:
-            global_valid_s = f1_val_s
-            torch.save(model.state_dict(), output_file_s)
-            final_string = final_string+" BEST on %s F1 on TEST SET %.2f"%(second_prefix, 100*f1_test_s)
+        if f1_val_ppg > global_valid_ppg:
+            global_valid_ppg = f1_val_ppg
+            torch.save(model.state_dict(), output_file_ppg)
+            final_string += " || BEST PPG (Test F1: %.2f)"%(100*f1_test_ppg)
         
-        final_string = final_string+" with training time %d"%((end-start))
-        print(final_string)
+        print(final_string + " Time: %d s"%(end-start))
         sys.stdout.flush()
-        torch.cuda.empty_cache()
 
 
 if __name__ == "__main__":
