@@ -47,35 +47,37 @@ class ProjHead(torch.nn.Module):
     
 #添加1-DCNN提取器类
 class CNN1DExtractor(nn.Module):
+    """
+    一个基于 IEEE TIFS 2021 (Hwang et al.) 论文中CNN架构的1D特征提取器。
+    """
    
-    def __init__(self, in_channels=1, num_filters_start=64):
+    def __init__(self, in_channels=1, embed_dim=256):
         super(CNN1DExtractor, self).__init__()
         
         # --- 卷积块 1 ---
         self.block1 = nn.Sequential(
-            nn.Conv1d(in_channels=in_channels, out_channels=num_filters_start, kernel_size=7, padding='same'),#padding='same'确保卷积操作后的输出信号长度与输入信号长度相同
-            nn.BatchNorm1d(num_filters_start),
+            nn.Conv1d(in_channels=in_channels, out_channels=64, kernel_size=5, stride=1, padding=2),
+            nn.BatchNorm1d(64),
             nn.ReLU(),
-            nn.MaxPool1d(kernel_size=2)
+            nn.MaxPool1d(kernel_size=2, stride=2)
         )
         
         # --- 卷积块 2 ---
         self.block2 = nn.Sequential(
-            nn.Conv1d(in_channels=num_filters_start, out_channels=num_filters_start * 2, kernel_size=7, padding='same'),
-            nn.BatchNorm1d(num_filters_start * 2),
+            nn.Conv1d(in_channels=64, out_channels=128, kernel_size=5, stride=1, padding=2),
+            nn.BatchNorm1d(128),
             nn.ReLU(),
-            nn.MaxPool1d(kernel_size=2)
+            nn.MaxPool1d(kernel_size=2, stride=2)
         )
         
         # --- 卷积块 3 ---
         self.block3 = nn.Sequential(
-            nn.Conv1d(in_channels=num_filters_start * 2, out_channels=num_filters_start * 4, kernel_size=7, padding='same'),
-            nn.BatchNorm1d(num_filters_start * 4),
+            nn.Conv1d(in_channels=128, out_channels=256, kernel_size=5, stride=1, padding=2),
+            nn.BatchNorm1d(256),
             nn.ReLU(),
-            nn.MaxPool1d(kernel_size=2)
         )
         
-    
+        self.fc_out = nn.Linear(256, embed_dim)
         self.global_pool = nn.AdaptiveAvgPool1d(1)#一维自适应平均池化，不需要指定 kernel_size，只需要输入需要的输出长度。它会自动计算出合适的池化窗口大小和步长，来得到想要的输出尺寸。比如这里输入是 (batch_size, channels, length)，输出就是 (batch_size, channels, 1)
 
     def forward(self, x):
@@ -87,6 +89,7 @@ class CNN1DExtractor(nn.Module):
         x = self.global_pool(x)
         
         x = torch.flatten(x, 1)
+        x = self.fc_out(x)
         
         return x
     
